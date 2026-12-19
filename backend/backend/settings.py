@@ -216,6 +216,7 @@ if DEBUG:
         "http://127.0.0.1:8000",
         "http://localhost:5500",
         "http://127.0.0.1:5500",
+        "http://localhost:5173",
     ]
 else:
     CORS_ALLOWED_ORIGINS = [
@@ -256,3 +257,11 @@ CACHES = {
         }
     }
 }
+
+
+SSLCOMMERZ_STORE_ID = env("SSLCOMMERZ_STORE_ID")
+SSLCOMMERZ_STORE_PASS = env("SSLCOMMERZ_STORE_PASS")
+SSLCOMMERZ_IS_SANDBOX = True
+BACKEND_BASE_URL = env("BACKEND_BASE_URL", default="https://your-ngrok-url.ngrok-free.app")
+
+RECAPTCHA_SECRET_KEY = env("RECAPTCHA_SECRET_KEY", default="")
