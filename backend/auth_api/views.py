@@ -4,6 +4,8 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from django.core.cache import cache
 from django.contrib.auth import get_user_model
@@ -151,13 +153,16 @@ def check_update_request_data(user_instance, request):
     return current_user
 
 
+
 class RefreshTokenView(APIView):
     permission_classes = [AllowAny]
 
-
     @extend_schema(
         summary="Refresh Access and Refresh Tokens",
-        description="Pass a valid refresh token to get a new access token, an updated refresh token, and user role metadata.",
+        description=(
+            "Pass a valid refresh token to get a new access token "
+            "and an updated refresh token."
+        ),
         request=RefreshRequestSerializer,
         responses={
             200: RefreshResponseSerializer,
@@ -184,66 +189,80 @@ class RefreshTokenView(APIView):
                 value={"detail": "This account is deactivated."},
                 response_only=True,
             ),
-        ]
+        ],
     )
     def post(self, request, *args, **kwargs):
         request_serializer = RefreshRequestSerializer(data=request.data)
+
         if not request_serializer.is_valid():
-            return Response(request_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        
+            return Response(
+                request_serializer.errors,
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         raw_refresh_token = request_serializer.validated_data["refresh_token"]
 
         try:
             token = RefreshToken(raw_refresh_token)
-            
-            user_id = token.get("user_id") 
+
+            user_id = token.get("user_id")
 
             if not user_id:
                 return Response(
-                    {"detail": "Invalid Token."}, 
-                    status=status.HTTP_400_BAD_REQUEST
+                    {"detail": "Invalid Token."},
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-            
+
             target_user = User.objects.get(id=user_id)
 
-            user_role = get_user_role(target_user)
-            
             if not target_user.is_active:
                 return Response(
-                    {"detail": "This account is deactivated."}, 
-                    status=status.HTTP_403_FORBIDDEN
+                    {"detail": "This account is deactivated."},
+                    status=status.HTTP_403_FORBIDDEN,
                 )
 
-            new_access_token = token.access_token
-            
-            token.rotate() 
-            new_refresh_token = str(token)
+            refresh_serializer = TokenRefreshSerializer(
+                data={"refresh": raw_refresh_token}
+            )
+            refresh_serializer.is_valid(raise_exception=True)
+
+            token_data = refresh_serializer.validated_data
 
             response_data = {
-                "user_id": target_user.id,
-                "user_role": user_role,
-                "access_token": str(new_access_token),
-                "access_token_expiry": timezone.now() + new_access_token.lifetime,
-                "refresh_token": new_refresh_token
+                "access_token": token_data["access"],
+                "refresh_token": token_data["refresh"],
+                "access_token_expiry": (
+                    timezone.now() + api_settings.ACCESS_TOKEN_LIFETIME
+                ),
             }
-            
-            return Response(response_data, status=status.HTTP_200_OK)
 
-        except (TokenError, InvalidToken) as e:
+            response_serializer = RefreshResponseSerializer(response_data)
+
             return Response(
-                {"detail": "Token is invalid or expired."}, 
-                status=status.HTTP_401_UNAUTHORIZED
+                response_serializer.data,
+                status=status.HTTP_200_OK,
             )
+
+        except (TokenError, InvalidToken):
+            return Response(
+                {"detail": "Token is invalid or expired."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
         except User.DoesNotExist:
             return Response(
-                {"detail": "User associated with this token does not exist."}, 
-                status=status.HTTP_401_UNAUTHORIZED
+                {"detail": "User associated with this token does not exist."},
+                status=status.HTTP_401_UNAUTHORIZED,
             )
-        except Exception as e:
+
+        except Exception:
+            logger.exception("Refresh token processing failed.")
+
             return Response(
-                {"error": str(e)}, 
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {"detail": "Unable to refresh token. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
 
 
 @extend_schema(
