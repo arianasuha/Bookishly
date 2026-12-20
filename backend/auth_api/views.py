@@ -487,23 +487,27 @@ class LoginView(APIView):
 
 
 
+
 @extend_schema(
     summary="User Logout",
-    description=("Logout by blacklisting the refresh token."),
+    description="Logs out the user by blacklisting the supplied refresh token.",
     tags=["Authentication"],
     request=LogoutRequestSerializer,
     responses={
         status.HTTP_200_OK: OpenApiResponse(
-            response=LoginResponseSerializer,
             description="Successful logout.",
         ),
         status.HTTP_400_BAD_REQUEST: OpenApiResponse(
             response=ErrorResponseSerializer,
-            description=("Bad Request. Missing tokens."),
+            description="Missing refresh token.",
+        ),
+        status.HTTP_401_UNAUTHORIZED: OpenApiResponse(
+            response=ErrorResponseSerializer,
+            description="Invalid, expired, or already blacklisted refresh token.",
         ),
         status.HTTP_500_INTERNAL_SERVER_ERROR: OpenApiResponse(
             response=ErrorResponseSerializer,
-            description="Internal Server Error.",
+            description="Internal server error.",
         ),
     },
     examples=[
@@ -511,40 +515,61 @@ class LoginView(APIView):
             name="Successful Logout",
             response_only=True,
             status_codes=["200"],
-            value={"success": "Logged out successfully"},
+            value={"success": "Logout successful."},
         ),
         OpenApiExample(
-            name="Missing Tokens Error",
+            name="Missing Refresh Token",
             response_only=True,
             status_codes=["400"],
-            value={"error": "Tokens are required"},
+            value={"detail": "Refresh token is required."},
+        ),
+        OpenApiExample(
+            name="Invalid Refresh Token",
+            response_only=True,
+            status_codes=["401"],
+            value={"detail": "Invalid or expired refresh token."},
         ),
     ],
 )
 class LogoutView(APIView):
-    """Logout by blacklisting the refresh token"""
+    """Logout by blacklisting the refresh token."""
 
     permission_classes = [AllowAny]
 
-    def post(self, request, *args, **kwargs):  #check token validity
+    def post(self, request, *args, **kwargs):
         try:
-            refresh_token = request.data.get("refresh_token")
+            request_serializer = LogoutRequestSerializer(data=request.data)
 
-            if not refresh_token:
+            if not request_serializer.is_valid():
                 return Response(
-                    {"detail": "Refresh token is required."}, 
-                    status=status.HTTP_400_BAD_REQUEST
+                    request_serializer.errors,
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-            
-            token = RefreshToken(refresh_token)
+
+            raw_refresh_token = request_serializer.validated_data["refresh"]
+
+            token = RefreshToken(raw_refresh_token)
             token.blacklist()
 
             return Response(
-                {"success": "Logout successful."}, status=status.HTTP_200_OK
+                {"success": "Logout successful."},
+                status=status.HTTP_200_OK,
             )
-        
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        except (TokenError, InvalidToken):
+            return Response(
+                {"detail": "Invalid or expired refresh token."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        except Exception:
+            logger.exception("Logout processing failed.")
+
+            return Response(
+                {"detail": "Unable to complete logout. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
 
 
 
