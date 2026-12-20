@@ -1,8 +1,11 @@
+import logging
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from django.core.cache import cache
 from django.contrib.auth import get_user_model
@@ -32,8 +35,16 @@ from .serializers import (
     UserRetrieveSerializer
 )
 from .paginations import UserPagination
+from .login_throttling import (
+    is_cooldown_active,
+    requires_captcha,
+    is_ip_rate_limited,
+    record_failed_login,
+    clear_login_failures,
+    verify_recaptcha,
+)
 
-
+logger = logging.getLogger(__name__)
 User = get_user_model()
 DUMMY_PASSWORD_HASH = make_password("dummy_password")
 
@@ -142,13 +153,16 @@ def check_update_request_data(user_instance, request):
     return current_user
 
 
+
 class RefreshTokenView(APIView):
     permission_classes = [AllowAny]
 
-
     @extend_schema(
         summary="Refresh Access and Refresh Tokens",
-        description="Pass a valid refresh token to get a new access token, an updated refresh token, and user role metadata.",
+        description=(
+            "Pass a valid refresh token to get a new access token "
+            "and an updated refresh token."
+        ),
         request=RefreshRequestSerializer,
         responses={
             200: RefreshResponseSerializer,
@@ -175,66 +189,80 @@ class RefreshTokenView(APIView):
                 value={"detail": "This account is deactivated."},
                 response_only=True,
             ),
-        ]
+        ],
     )
     def post(self, request, *args, **kwargs):
         request_serializer = RefreshRequestSerializer(data=request.data)
+
         if not request_serializer.is_valid():
-            return Response(request_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        
+            return Response(
+                request_serializer.errors,
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         raw_refresh_token = request_serializer.validated_data["refresh_token"]
 
         try:
             token = RefreshToken(raw_refresh_token)
-            
-            user_id = token.get("user_id") 
+
+            user_id = token.get("user_id")
 
             if not user_id:
                 return Response(
-                    {"detail": "Invalid Token."}, 
-                    status=status.HTTP_400_BAD_REQUEST
+                    {"detail": "Invalid Token."},
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-            
+
             target_user = User.objects.get(id=user_id)
 
-            user_role = get_user_role(target_user)
-            
             if not target_user.is_active:
                 return Response(
-                    {"detail": "This account is deactivated."}, 
-                    status=status.HTTP_403_FORBIDDEN
+                    {"detail": "This account is deactivated."},
+                    status=status.HTTP_403_FORBIDDEN,
                 )
 
-            new_access_token = token.access_token
-            
-            token.rotate() 
-            new_refresh_token = str(token)
+            refresh_serializer = TokenRefreshSerializer(
+                data={"refresh": raw_refresh_token}
+            )
+            refresh_serializer.is_valid(raise_exception=True)
+
+            token_data = refresh_serializer.validated_data
 
             response_data = {
-                "user_id": target_user.id,
-                "user_role": user_role,
-                "access_token": str(new_access_token),
-                "access_token_expiry": timezone.now() + new_access_token.lifetime,
-                "refresh_token": new_refresh_token
+                "access_token": token_data["access"],
+                "refresh_token": token_data["refresh"],
+                "access_token_expiry": (
+                    timezone.now() + api_settings.ACCESS_TOKEN_LIFETIME
+                ),
             }
-            
-            return Response(response_data, status=status.HTTP_200_OK)
 
-        except (TokenError, InvalidToken) as e:
+            response_serializer = RefreshResponseSerializer(response_data)
+
             return Response(
-                {"detail": "Token is invalid or expired."}, 
-                status=status.HTTP_401_UNAUTHORIZED
+                response_serializer.data,
+                status=status.HTTP_200_OK,
             )
+
+        except (TokenError, InvalidToken):
+            return Response(
+                {"detail": "Token is invalid or expired."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
         except User.DoesNotExist:
             return Response(
-                {"detail": "User associated with this token does not exist."}, 
-                status=status.HTTP_401_UNAUTHORIZED
+                {"detail": "User associated with this token does not exist."},
+                status=status.HTTP_401_UNAUTHORIZED,
             )
-        except Exception as e:
+
+        except Exception:
+            logger.exception("Refresh token processing failed.")
+
             return Response(
-                {"error": str(e)}, 
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                {"detail": "Unable to refresh token. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
 
 
 @extend_schema(
@@ -253,14 +281,21 @@ class RefreshTokenView(APIView):
         status.HTTP_400_BAD_REQUEST: OpenApiResponse(
             response=ErrorResponseSerializer,
             description=(
-                "Bad Request. Occurs on invalid credentials, deactivated account, "
-                "missing email/password, or other pre-auth failures."
+                "Bad Request. Occurs when email/password are missing "
+                "or required CAPTCHA verification is unsuccessful."
             ),
         ),
         status.HTTP_500_INTERNAL_SERVER_ERROR: OpenApiResponse(
             response=ErrorResponseSerializer,
             description="Internal Server Error.",
         ),
+        status.HTTP_429_TOO_MANY_REQUESTS: OpenApiResponse(
+            response=ErrorResponseSerializer,
+            description=(
+                "Too Many Requests. Returned when an account is in cooldown "
+                "or excessive failed login attempts are detected from an IP."
+            ),
+        ),      
     },
     examples=[
         OpenApiExample(
@@ -306,37 +341,93 @@ class RefreshTokenView(APIView):
         OpenApiExample(
             name="Invalid Credentials Error",
             response_only=True,
-            status_codes=["400"],
-            value={"error": "Invalid credentials"},
-        ),
-        OpenApiExample(
-            name="Deactivated Account Error",
-            response_only=True,
-            status_codes=["400"],
-            value={"error": "Account is deactivated. Contact your admin"},
+            status_codes=["403"],
+            value={"detail": "Invalid credentials"},
         ),
         OpenApiExample(
             name="Missing Email/Password Error",
             response_only=True,
             status_codes=["400"],
-            value={"error": "Email and password are required"},
+            value={"detail": "Email and password are required"},
+        ),
+        OpenApiExample(
+            name="Account Cooldown Error",
+            response_only=True,
+            status_codes=["429"],
+            value={
+                "detail": "Too many failed attempts. Please try again later.",
+                "cooldown_active": True,
+            },
+        ),
+        OpenApiExample(
+            name="IP Throttle Error",
+            response_only=True,
+            status_codes=["429"],
+            value={
+                "detail": (
+                    "Too many login attempts from this network. "
+                    "Please try again shortly."
+                )
+            },
+        ),
+        OpenApiExample(
+            name="CAPTCHA Required Error",
+            response_only=True,
+            status_codes=["400"],
+            value={
+                "detail": "CAPTCHA verification is required.",
+                "captcha_required": True,
+            },
         ),
     ],
 )
-
 class LoginView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, *args, **kwargs):
-        email = request.data.get("email")
-        password = request.data.get("password")
+        email = (request.data.get("email") or "").strip()
+        password = request.data.get("password") or ""
+        recaptcha_token = request.data.get("recaptcha_token")
 
         if not email or not password:
             return Response(
-                {"detail": "Email and password are required."}, 
-                status=status.HTTP_400_BAD_REQUEST
+                {"detail": "Email and password are required."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
+        ip = request.META.get("REMOTE_ADDR", "")
+
+        # 1. Check account cooldown.
+        if is_cooldown_active(email):
+            return Response(
+                {
+                    "detail": "Too many failed attempts. Please try again later.",
+                    "cooldown_active": True,
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # 2. Check whether this IP has triggered the temporary throttle.
+        if is_ip_rate_limited(ip):
+            return Response(
+                {
+                    "detail": "Too many login attempts from this network. Please try again shortly."
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        # 3. Require CAPTCHA after 7 account failures.
+        if requires_captcha(email):
+            if not verify_recaptcha(recaptcha_token):
+                return Response(
+                    {
+                        "detail": "Please complete the reCAPTCHA verification.",
+                        "captcha_required": True,
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        # 4. Find the account.
         try:
             target_user = User.objects.get(email=email)
             user_exists = True
@@ -344,50 +435,26 @@ class LoginView(APIView):
             target_user = None
             user_exists = False
 
+        # 5. Verify password. Keep dummy hashing for nonexistent accounts.
         if user_exists:
             is_password_correct = target_user.check_password(password)
             is_active = target_user.is_active
         else:
-            check_password(password, DUMMY_PASSWORD_HASH) 
+            check_password(password, DUMMY_PASSWORD_HASH)
             is_password_correct = False
-            is_active = True
+            is_active = False
 
-        if not is_active:
-            return Response(
-                {"detail": "This account is deactivated. Please contact the administrator to reactivate your account."}, 
-                status=status.HTTP_403_FORBIDDEN
-            )
-
-        cache_key = f"failed_attempts_{email}"
-
-        if not is_password_correct:
-            failed_attempts = cache.get(cache_key, 0) + 1
-            cache.set(cache_key, failed_attempts, timeout=86400)
-
-            if target_user:
-                if failed_attempts >= 5:
-                    target_user.is_active = False
-                    target_user.save() 
-                    cache.delete(cache_key)
-                    
-                    return Response(
-                        {"detail": "This account has been deactivated due to too many failed login attempts. Please contact the administrator to reactivate your account."},
-                        status=status.HTTP_403_FORBIDDEN
-                    )
-
-                if failed_attempts >= 3 and failed_attempts < 5:
-                    remaining = 5 - failed_attempts
-                    return Response(
-                        {"detail": f"Warning: Invalid credentials. You have {remaining} attempts left before your account is deactivated."},
-                        status=status.HTTP_403_FORBIDDEN
-                    )
+        # 6. Record failed authentication.
+        if not is_password_correct or not is_active:
+            record_failed_login(email, ip)
 
             return Response(
-                {"detail": "Invalid credentials. Please try again."}, 
-                status=status.HTTP_403_FORBIDDEN
+                {"detail": "Invalid credentials. Please try again."},
+                status=status.HTTP_403_FORBIDDEN,
             )
 
-        cache.delete(cache_key)
+        # 7. Successful login clears account-level failures.
+        clear_login_failures(email)
 
         try:
             refresh = RefreshToken.for_user(target_user)
@@ -398,35 +465,49 @@ class LoginView(APIView):
                 "refresh_token": str(refresh),
                 "user_id": target_user.pk,
                 "user_role": user_role,
-                "access_token_expiry": timezone.now() + refresh.access_token.lifetime 
+                "access_token_expiry": (
+                    timezone.now() + refresh.access_token.lifetime
+                ),
             }
-            
+
             response_serializer = LoginResponseSerializer(response_data)
-            return Response(response_serializer.data, status=status.HTTP_200_OK)
-            
-        except Exception as e:
+
             return Response(
-                {"error": str(e)}, 
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+                response_serializer.data,
+                status=status.HTTP_200_OK,
             )
+
+        except Exception:
+            logger.exception("Login token generation failed.")
+
+            return Response(
+                {"detail": "Unable to complete login. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+
+
 
 @extend_schema(
     summary="User Logout",
-    description=("Logout by blacklisting the refresh token."),
+    description="Logs out the user by blacklisting the supplied refresh token.",
     tags=["Authentication"],
     request=LogoutRequestSerializer,
     responses={
         status.HTTP_200_OK: OpenApiResponse(
-            response=LoginResponseSerializer,
             description="Successful logout.",
         ),
         status.HTTP_400_BAD_REQUEST: OpenApiResponse(
             response=ErrorResponseSerializer,
-            description=("Bad Request. Missing tokens."),
+            description="Missing refresh token.",
+        ),
+        status.HTTP_401_UNAUTHORIZED: OpenApiResponse(
+            response=ErrorResponseSerializer,
+            description="Invalid, expired, or already blacklisted refresh token.",
         ),
         status.HTTP_500_INTERNAL_SERVER_ERROR: OpenApiResponse(
             response=ErrorResponseSerializer,
-            description="Internal Server Error.",
+            description="Internal server error.",
         ),
     },
     examples=[
@@ -434,40 +515,61 @@ class LoginView(APIView):
             name="Successful Logout",
             response_only=True,
             status_codes=["200"],
-            value={"success": "Logged out successfully"},
+            value={"success": "Logout successful."},
         ),
         OpenApiExample(
-            name="Missing Tokens Error",
+            name="Missing Refresh Token",
             response_only=True,
             status_codes=["400"],
-            value={"error": "Tokens are required"},
+            value={"detail": "Refresh token is required."},
+        ),
+        OpenApiExample(
+            name="Invalid Refresh Token",
+            response_only=True,
+            status_codes=["401"],
+            value={"detail": "Invalid or expired refresh token."},
         ),
     ],
 )
 class LogoutView(APIView):
-    """Logout by blacklisting the refresh token"""
+    """Logout by blacklisting the refresh token."""
 
     permission_classes = [AllowAny]
 
-    def post(self, request, *args, **kwargs):  #check token validity
+    def post(self, request, *args, **kwargs):
         try:
-            refresh_token = request.data.get("refresh_token")
+            request_serializer = LogoutRequestSerializer(data=request.data)
 
-            if not refresh_token:
+            if not request_serializer.is_valid():
                 return Response(
-                    {"detail": "Refresh token is required."}, 
-                    status=status.HTTP_400_BAD_REQUEST
+                    request_serializer.errors,
+                    status=status.HTTP_400_BAD_REQUEST,
                 )
-            
-            token = RefreshToken(refresh_token)
+
+            raw_refresh_token = request_serializer.validated_data["refresh"]
+
+            token = RefreshToken(raw_refresh_token)
             token.blacklist()
 
             return Response(
-                {"success": "Logout successful."}, status=status.HTTP_200_OK
+                {"success": "Logout successful."},
+                status=status.HTTP_200_OK,
             )
-        
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        except (TokenError, InvalidToken):
+            return Response(
+                {"detail": "Invalid or expired refresh token."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
+
+        except Exception:
+            logger.exception("Logout processing failed.")
+
+            return Response(
+                {"detail": "Unable to complete logout. Please try again."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
 
 
 

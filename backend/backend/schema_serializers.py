@@ -37,7 +37,7 @@ class RefreshRequestSerializer(serializers.Serializer):
 class ErrorResponseSerializer(serializers.Serializer):  # pylint: disable=W0223
     """Standard error response structure (HTTP 400, 429, 500)."""
 
-    error = serializers.CharField(
+    detail = serializers.CharField(
         help_text="A descriptive error message explaining the failure or status."
     )
 
